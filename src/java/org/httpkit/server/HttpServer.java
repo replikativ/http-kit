@@ -90,6 +90,52 @@ public class HttpServer implements Runnable {
     // shared, single thread
     private final ByteBuffer buffer = ByteBuffer.allocateDirect(1024 * 64 - 1);
 
+    /**
+     * Per-connection ceiling on bytes queued for write. Exceeding it closes
+     * the connection. Zero or negative (the DEFAULT) disables the ceiling.
+     *
+     * <p><b>Off by default, deliberately.</b> A size ceiling cannot currently
+     * distinguish a stalled peer from a large response, because
+     * {@code HttpUtils.bodyBuffer} materialises a whole body into a single
+     * ByteBuffer: a 100 MB download to a perfectly healthy client arrives at
+     * {@code tryWrite} as one 100 MB enqueue and would trip any ceiling below
+     * it. Measured: with a 64 MiB ceiling that download is truncated; with the
+     * ceiling off it completes. Enabling this is therefore a deployment
+     * decision for a server whose responses are known to be small and
+     * incremental -- typically WebSocket or SSE.
+     *
+     * <p>{@link #queueHighWaterBytes} is the part that is safe to leave on: it
+     * only reports, and reporting cannot truncate anything.
+     *
+     * <p>See {@link ServerAtta#queuedBytes}.
+     */
+    public volatile long maxQueuedBytes = 0;
+
+    /**
+     * Per-connection HIGH water mark: above this, {@code writable?} reports
+     * false and the writable handler will fire when the queue drains again.
+     *
+     * <p>Default 64 KiB, matching Netty's {@code WriteBufferWaterMark}. It is
+     * a signal, not a limit, so it is cheap to leave on -- and it has to be
+     * small enough to fire before memory is a problem, which a multi-megabyte
+     * mark is not: at 4 MiB per connection nothing would be reported until
+     * tens of gigabytes were queued across a large connection count.
+     *
+     * <p>Zero or negative disables the signal.
+     */
+    public volatile long queueHighWaterBytes = 64L * 1024;
+
+    /**
+     * Per-connection LOW water mark: writability is restored only when the
+     * queue falls below this, not when it falls below
+     * {@link #queueHighWaterBytes}.
+     *
+     * <p>Default 32 KiB (half the high mark). The gap is the point -- see
+     * {@link ServerAtta#unwritable}. Netty rejects a configuration with
+     * high &lt; low; so does {@code run-server}.
+     */
+    public volatile long queueLowWaterBytes = 32L * 1024;
+
     private final ContextLogger<String, Throwable> errorLogger;
     private final ContextLogger<String, Throwable> warnLogger;
     private final EventLogger<String> eventLogger;
@@ -258,12 +304,15 @@ public class HttpServer implements Runnable {
         }
 
         ServerAtta att = (ServerAtta) key.attachment();
-        // The socket is gone, so nothing can still be in flight: this is the
-        // one point where releasing the permessage-deflate codec is
-        // unconditionally safe, and the only one that always runs (serverClose
-        // sets closedRan, which suppresses onClose).
-        if (att != null && att.channel != null) {
-            att.channel.releasePerMessageDeflate();
+        if (att != null) {
+            att.discardQueued();
+            // The socket is gone, so nothing can still be in flight: this is
+            // the one point where releasing the permessage-deflate codec is
+            // unconditionally safe, and the only one that always runs
+            // (serverClose sets closedRan, which suppresses onClose).
+            if (att.channel != null) {
+                att.channel.releasePerMessageDeflate();
+            }
         }
         if (att instanceof HttpAtta) {
             handler.clientClose(att.channel, -1);
@@ -512,20 +561,23 @@ public class HttpServer implements Runnable {
     private void doWrite(SelectionKey key) {
         ServerAtta atta = (ServerAtta) key.attachment();
         SocketChannel ch = (SocketChannel) key.channel();
+        boolean fireWritable = false;
         try {
             // the sync is per socket (per client). virtually, no contention
             // 1. keep byte data order, 2. ensure visibility
             synchronized (atta) {
                 LinkedList<ByteBuffer> toWrites = atta.toWrites;
                 int size = toWrites.size();
+                // The return value is exactly what left the queue, so the
+                // accounting stays O(1) rather than re-summing the list.
                 if (size == 1) {
-                    ch.write(toWrites.get(0));
+                    atta.queuedBytes -= ch.write(toWrites.get(0));
                     // TODO investigate why needed.
                     // ws request for write, but has no data?
                 } else if (size > 0) {
                     ByteBuffer buffers[] = new ByteBuffer[size];
                     toWrites.toArray(buffers);
-                    ch.write(buffers, 0, buffers.length);
+                    atta.queuedBytes -= ch.write(buffers, 0, buffers.length);
                 }
                 Iterator<ByteBuffer> ite = toWrites.iterator();
                 while (ite.hasNext()) {
@@ -533,6 +585,7 @@ public class HttpServer implements Runnable {
                         ite.remove();
                     }
                 }
+                fireWritable = restoredWritability(atta);
                 // all done
                 if (toWrites.size() == 0) {
                     if (atta.isKeepAlive()) {
@@ -549,15 +602,29 @@ public class HttpServer implements Runnable {
             }
         } catch (IOException e) { // the remote forcibly closed the connection
             closeKey(key, CLOSE_AWAY);
+            return;
+        }
+        // Fired OUTSIDE the lock: an application handler must never run while
+        // holding the per-connection monitor the write path needs.
+        if (fireWritable && atta.channel != null) {
+            atta.channel.onWritable();
         }
     }
 
-    public void tryWrite(final SelectionKey key, ByteBuffer... buffers) {
-        tryWrite(key, false, buffers);
+    public boolean tryWrite(final SelectionKey key, ByteBuffer... buffers) {
+        return tryWrite(key, false, buffers);
     }
 
-    public void tryWrite(final SelectionKey key, boolean chunkInprogress, ByteBuffer... buffers) {
+    /**
+     * @return true if the data went to the socket immediately, false if any of
+     *         it had to be queued. The common case is true: this is called on
+     *         the caller's thread and the socket buffer is usually empty, which
+     *         is why http-kit attempts the write here rather than always
+     *         deferring to the IO thread.
+     */
+    public boolean tryWrite(final SelectionKey key, boolean chunkInprogress, ByteBuffer... buffers) {
         ServerAtta atta = (ServerAtta) key.attachment();
+        boolean writtenImmediately = true;
         synchronized (atta) {
             atta.chunkedResponseInprogress(chunkInprogress);
             if (atta.toWrites.isEmpty()) {
@@ -571,24 +638,95 @@ public class HttpServer implements Runnable {
                         for (ByteBuffer b : buffers) {
                             if (b.hasRemaining()) {
                                 atta.toWrites.add(b);
+                                atta.queuedBytes += b.remaining();
                             }
                         }
+                        writtenImmediately = false;
+                        updateWritabilityOnGrowth(atta);
                         pending.add(new PendingKey(key, PendingKey.OP_WRITE));
                         selector.wakeup();
+                        closeIfQueueExceeded(key, atta);
                     } else if (!atta.isKeepAlive()) {
                         pending.add(new PendingKey(key, CLOSE_NORMAL));
                         selector.wakeup();
                     }
                 } catch (IOException e) {
+                    writtenImmediately = false;
                     pending.add(new PendingKey(key, CLOSE_AWAY));
                     selector.wakeup();
                 }
             } else {
                 // If has pending write, order should be maintained. (WebSocket)
                 Collections.addAll(atta.toWrites, buffers);
+                for (ByteBuffer b : buffers) {
+                    atta.queuedBytes += b.remaining();
+                }
+                writtenImmediately = false;
+                updateWritabilityOnGrowth(atta);
                 pending.add(new PendingKey(key, PendingKey.OP_WRITE));
                 selector.wakeup();
+                closeIfQueueExceeded(key, atta);
             }
+        }
+        return writtenImmediately;
+    }
+
+    /**
+     * Drop a connection whose peer has stopped reading.
+     *
+     * <p>Called with {@code atta}'s monitor held. Closing is the honest
+     * response rather than a harsh one: past this point the queue is memory
+     * the peer has given no sign it will ever consume, and a connection nobody
+     * drains is not a connection. An application that respects the
+     * {@code false} returned by {@code send!} past the high-water mark never
+     * reaches here.
+     *
+     * <p>Zero or negative disables the ceiling, restoring the previous
+     * unbounded behaviour for anyone who needs it.
+     */
+    /**
+     * Called with {@code atta}'s monitor held, after {@code queuedBytes} rose.
+     * Sets the unwritable flag on the low-to-high transition only.
+     */
+    private void updateWritabilityOnGrowth(ServerAtta atta) {
+        if (queueHighWaterBytes > 0 && !atta.unwritable
+                && atta.queuedBytes > queueHighWaterBytes) {
+            atta.unwritable = true;
+        }
+    }
+
+    /**
+     * Called with {@code atta}'s monitor held, after {@code queuedBytes} fell.
+     * Returns true if writability was just restored, so the caller can fire the
+     * handler OUTSIDE the lock -- once, on the transition, as Netty does.
+     */
+    private boolean restoredWritability(ServerAtta atta) {
+        if (atta.unwritable && atta.queuedBytes <= queueLowWaterBytes) {
+            atta.unwritable = false;
+            return true;
+        }
+        return false;
+    }
+
+    private void closeIfQueueExceeded(SelectionKey key, ServerAtta atta) {
+        // Latched: the condition stays true until the IO thread gets around to
+        // closing, and the application keeps sending in the meantime. Without
+        // this, one overflow produced 16 warn logs and 16 duplicate CLOSE_AWAY
+        // keys.
+        if (maxQueuedBytes > 0 && atta.queuedBytes > maxQueuedBytes
+                && !atta.overflowClosed) {
+            atta.overflowClosed = true;
+            String msg = "closing connection: " + atta.queuedBytes
+                    + " bytes queued exceeds max-queued-bytes " + maxQueuedBytes
+                    + "; the peer is not reading";
+            // A real exception, not null: DEFAULT_WARN_LOGGER prints
+            // e.getMessage() unconditionally, and Telemetry.log swallows the
+            // resulting NPE -- so passing null makes the only diagnostic this
+            // feature has silent in the default configuration.
+            Telemetry.log(warnLogger, msg, new IOException(msg));
+            Telemetry.log(eventLogger, eventNames.serverQueueOverflow);
+            pending.add(new PendingKey(key, CLOSE_AWAY));
+            selector.wakeup();
         }
     }
 
