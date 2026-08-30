@@ -7,7 +7,7 @@
         :url "https://github.com/replikativ/http-kit"
         :connection "scm:git:https://github.com/replikativ/http-kit.git"
         :developerConnection "scm:git:ssh://git@github.com/replikativ/http-kit.git"
-        :tag "replikativ/release-2.9.0-beta4.1"}
+        :tag "replikativ-v2.9.0-beta4.1"}
 
   :license
   {:name "Apache License, Version 2.0"
