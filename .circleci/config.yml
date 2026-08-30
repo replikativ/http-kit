@@ -1,0 +1,115 @@
+version: 2.1
+
+executors:
+  lein:
+    parameters:
+      java:
+        type: string
+    docker:
+      # Match upstream's JDK matrix and Leiningen version. The Debian release
+      # is pinned as well so a base-image rollover cannot change a release.
+      - image: clojure:temurin-<< parameters.java >>-lein-2.12.0-bookworm
+    environment:
+      JVM_OPTS: -Xmx2g
+
+jobs:
+  test:
+    parameters:
+      java:
+        type: string
+    executor:
+      name: lein
+      java: << parameters.java >>
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - lein-v1-jdk<< parameters.java >>-{{ checksum "project.clj" }}
+            - lein-v1-jdk<< parameters.java >>-
+      - run:
+          name: Resolve dependencies
+          command: lein deps
+      - run:
+          name: Run JVM tests
+          command: lein test-ci
+          no_output_timeout: 5m
+      - save_cache:
+          key: lein-v1-jdk<< parameters.java >>-{{ checksum "project.clj" }}
+          paths:
+            - ~/.m2
+
+  build:
+    executor:
+      name: lein
+      java: "17"
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - lein-v1-jdk17-{{ checksum "project.clj" }}
+            - lein-v1-jdk17-
+      - run:
+          name: Build POM and JAR
+          command: |
+            lein pom
+            lein jar
+      - store_artifacts:
+          path: target/http-kit-2.9.0-beta4-replikativ.1.jar
+          destination: http-kit-2.9.0-beta4-replikativ.1.jar
+
+  deploy:
+    executor:
+      name: lein
+      java: "17"
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - lein-v1-jdk17-{{ checksum "project.clj" }}
+            - lein-v1-jdk17-
+      - run:
+          name: Verify release tag
+          command: test "$CIRCLE_TAG" = "replikativ-v2.9.0-beta4.1"
+      - run:
+          name: Deploy org.replikativ/http-kit to Clojars
+          command: lein deploy clojars
+
+workflows:
+  build-test-release:
+    jobs:
+      - test:
+          name: test-jdk17
+          java: "17"
+          filters:
+            tags:
+              only: /.*/
+      - test:
+          name: test-jdk21
+          java: "21"
+          filters:
+            tags:
+              only: /.*/
+      - test:
+          name: test-jdk25
+          java: "25"
+          filters:
+            tags:
+              only: /.*/
+      - build:
+          filters:
+            tags:
+              only: /.*/
+          requires:
+            - test-jdk17
+            - test-jdk21
+            - test-jdk25
+      - deploy:
+          context:
+            - clojars-deploy
+          filters:
+            branches:
+              ignore: /.*/
+            tags:
+              only: /^replikativ-v2\.9\.0-beta4\.1$/
+          requires:
+            - build

@@ -46,4 +46,6 @@ versions of both changes are released, consumers should return to
 `http-kit/http-kit` and this distribution should be retired.
 
 No artifact is published merely by preparing this branch. Publication and a
-matching Git tag are explicit release actions.
+matching Git tag are explicit release actions. CircleCI builds and tests normal
+branches, but deploys only the exact tag
+`replikativ-v2.9.0-beta4.1`; pushing `main` cannot publish by itself.
