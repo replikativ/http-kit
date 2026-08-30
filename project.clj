@@ -13,6 +13,15 @@
   {:name "Apache License, Version 2.0"
    :url  "https://www.apache.org/licenses/LICENSE-2.0.html"}
 
+  ;; The replikativ CircleCI context provides these as environment variables.
+  ;; Release publication is additionally restricted to an exact Git tag in
+  ;; .circleci/config.yml; ordinary main pushes only build and test.
+  :deploy-repositories
+  [["clojars" {:url "https://repo.clojars.org"
+                :username :env/clojars_username
+                :password :env/clojars_password
+                :sign-releases false}]]
+
   :global-vars {*warn-on-reflection* true}
 
   :javac-options     ["--release" "8" "-g"] ; Oldest version JVM to support
