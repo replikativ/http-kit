@@ -1,6 +1,12 @@
 <span><img src="http-kit-logo.png" alt="http-kit" width="140"/></span>  
 [**API**][cljdoc] | [**Wiki**][GitHub wiki] | [Slack][] | Latest releases: [v2.8.1](../../releases/tag/v2.8.1) or [v2.9.0-beta4](../../releases/tag/v2.9.0-beta4)
 
+> **Replikativ compatibility distribution:** this branch packages the two
+> focused upstream changes for WebSocket compression and outbound
+> backpressure. It preserves `org.httpkit.*` APIs but uses the distinct Maven
+> coordinate `org.replikativ/http-kit`. See [REPLIKATIV.md](REPLIKATIV.md)
+> before adding it to an application.
+
 [![Main tests][Main tests SVG]][Main tests URL]
 [![Graal tests][Graal tests SVG]][Graal tests URL]
 

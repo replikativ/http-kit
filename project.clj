@@ -1,7 +1,13 @@
-(defproject http-kit "2.9.0-beta4"
+(defproject org.replikativ/http-kit "2.9.0-beta4-replikativ.1"
   :author "Feng Shen (@shenfeng) and contributors"
-  :description "Simple, high-performance event-driven HTTP client+server for Clojure"
-  :url "https://github.com/http-kit/http-kit"
+  :description "Replikativ compatibility distribution of http-kit with bounded outbound queues and WebSocket compression"
+  :url "https://github.com/replikativ/http-kit"
+
+  :scm {:name "git"
+        :url "https://github.com/replikativ/http-kit"
+        :connection "scm:git:https://github.com/replikativ/http-kit.git"
+        :developerConnection "scm:git:ssh://git@github.com/replikativ/http-kit.git"
+        :tag "replikativ/release-2.9.0-beta4.1"}
 
   :license
   {:name "Apache License, Version 2.0"
