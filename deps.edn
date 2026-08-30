@@ -1,14 +1,13 @@
 ;; This deps.edn allows you to use http-kit as a deps.edn dependency.
 ;; When target/classes doesn't exist, you will be asked to run:
-;; `clj -X:deps prep` which calls `lein javac` to compile the java sources.
+;; `clj -X:deps prep`, which compiles the Java sources using the current JDK.
 
 {:paths ["src" "resources" "target/classes"]
  :aliases
  {:build
-  {:paths ["."]
-   :deps {babashka/process {:mvn/version "0.4.16"}}}}
+  {:paths ["."]}}
 
  :deps/prep-lib
  {:alias :build
-  :fn build/lein-javac
+  :fn build/javac
   :ensure "target/classes"}}
