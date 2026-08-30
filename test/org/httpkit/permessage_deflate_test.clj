@@ -333,7 +333,8 @@
 (deftest ^:integration ring-async-send-keeps-negotiated-compression
   (when-not @#'org.httpkit.server/no-ring-websockets?
     (testing "Ring AsyncSocket uses the same RFC 7692 framing as synchronous send"
-      (let [message (apply str (repeat 200 "collaborative-state "))
+      (let [text (apply str (repeat 200 "collaborative-state "))
+            message (StringBuilder. ^String text)
             completed (promise)
             failed (promise)
             server (server/run-server
@@ -354,7 +355,7 @@
               (is (some? ext) "the extension was negotiated")
               (let [[rsv1 payload] (read-frame! in)]
                 (is rsv1 "the asynchronous data frame must carry RSV1")
-                (is (= message (String. (.decompress client payload) "UTF-8"))))
+                (is (= text (String. (.decompress client payload) "UTF-8"))))
               (is (= true (deref completed 2000 ::timeout)))
               (is (= ::timeout (deref failed 100 ::timeout)))
               (finally
