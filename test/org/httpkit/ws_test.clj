@@ -484,15 +484,21 @@
 
         (finally (server)))
 
-      (is (= @log_
-            [[:server/open]
-             [:client/open]
-             [:client/message "hello"]
-             [:server/message "world"]
-             [:server/ping "foo"]
-             [:client/pong "foo"]
-             [:server/close 1000 "normal closure"]
-             [:client/close 1000 "normal closure"]])))))
+      (let [events @log_
+            before-close [[:server/open]
+                          [:client/open]
+                          [:client/message "hello"]
+                          [:server/message "world"]
+                          [:server/ping "foo"]
+                          [:client/pong "foo"]]
+            closes [[:server/close 1000 "normal closure"]
+                    [:client/close 1000 "normal closure"]]]
+        (is (= before-close (vec (take (count before-close) events))))
+        ;; These callbacks run on opposite endpoints and executors. Neither
+        ;; side's observation of the closing handshake happens-before the
+        ;; other, so their relative order is deliberately unspecified.
+        (is (= (frequencies closes)
+               (frequencies (drop (count before-close) events))))))))
 
 ;; ;; test many times, and connect result
 ;; ;; rm /tmp/test_results&& ./scripts/javac with-test && for i in {1..100}; do lein test org.httpkit.ws-test >> /tmp/test_results; done
