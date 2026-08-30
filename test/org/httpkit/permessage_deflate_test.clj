@@ -7,7 +7,8 @@
   through a real client and trivial to state directly."
   (:require
    [clojure.test :refer :all]
-   [org.httpkit.server :as server])
+   [org.httpkit.server :as server]
+   [ring.websocket :as ws])
   (:import
    [org.httpkit.server PerMessageDeflate WSDecoder]
    [org.httpkit ProtocolException]
@@ -328,6 +329,38 @@
                 (finally (.end client))))
             (finally (.close ^java.net.Socket sock))))
         (finally (server))))))
+
+(deftest ^:integration ring-async-send-keeps-negotiated-compression
+  (when-not @#'org.httpkit.server/no-ring-websockets?
+    (testing "Ring AsyncSocket uses the same RFC 7692 framing as synchronous send"
+      (let [message (apply str (repeat 200 "collaborative-state "))
+            completed (promise)
+            failed (promise)
+            server (server/run-server
+                    (constantly
+                     {::ws/listener
+                      {:on-open
+                       (fn [socket]
+                         (ws/send socket message
+                                  #(deliver completed true)
+                                  #(deliver failed %)))}})
+                    {:port 0 :join? false :websocket-compression? true})
+            port (:local-port (meta server))]
+        (try
+          (let [[sock in _out headers] (ws-handshake! port)
+                ext (some #(when (re-find #"(?i)^Sec-WebSocket-Extensions:" %) %) headers)
+                client (pmd "permessage-deflate")]
+            (try
+              (is (some? ext) "the extension was negotiated")
+              (let [[rsv1 payload] (read-frame! in)]
+                (is rsv1 "the asynchronous data frame must carry RSV1")
+                (is (= message (String. (.decompress client payload) "UTF-8"))))
+              (is (= true (deref completed 2000 ::timeout)))
+              (is (= ::timeout (deref failed 100 ::timeout)))
+              (finally
+                (.end client)
+                (.close ^java.net.Socket sock))))
+          (finally (server)))))))
 
 (deftest ^:integration server-close-does-not-fail-the-connection
   (testing "serverClose sends our CLOSE and then WAITS for the peer's (RFC 6455
