@@ -56,6 +56,10 @@ public abstract class ServerAtta {
      */
     boolean overflowClosed = false;
 
+    /** The overflow warning, logged by the IO thread outside this monitor.
+     *  Guarded by {@code synchronized (atta)}. */
+    String overflowMessage;
+
     /**
      * Whether the peer is behind: set when {@code queuedBytes} rises above the
      * HIGH mark, cleared only when it falls below the LOW mark.

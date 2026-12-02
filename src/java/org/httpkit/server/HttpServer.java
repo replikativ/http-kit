@@ -59,6 +59,8 @@ class PendingKey {
     public static final int OP_WRITE = -1;
     public static final int RESPONSE_COMPLETE = -2;
     public static final int NOTIFY_WRITABLE = -3;
+    // max-queued-bytes exceeded: log, then close (see closeIfQueueExceeded)
+    public static final int QUEUE_OVERFLOW = -4;
 }
 
 public class HttpServer implements Runnable {
@@ -853,18 +855,33 @@ public class HttpServer implements Runnable {
         if (maxQueuedBytes > 0 && atta.queuedBytes > maxQueuedBytes
                 && !atta.overflowClosed) {
             atta.overflowClosed = true;
-            String msg = "closing connection: " + atta.queuedBytes
+            atta.overflowMessage = "closing connection: " + atta.queuedBytes
                     + " bytes queued exceeds max-queued-bytes " + maxQueuedBytes
                     + "; the peer is not reading";
-            // A real exception, not null: DEFAULT_WARN_LOGGER prints
-            // e.getMessage() unconditionally, and Telemetry.log swallows the
-            // resulting NPE -- so passing null makes the only diagnostic this
-            // feature has silent in the default configuration.
-            Telemetry.log(warnLogger, msg, new IOException(msg));
-            Telemetry.log(eventLogger, eventNames.serverQueueOverflow);
-            pending.add(new PendingKey(key, CLOSE_AWAY));
+            // Logged by the IO thread, not here: every caller holds the
+            // connection's monitor, and a logger that closes the channel
+            // (taking the channel monitor) deadlocked against a send!
+            // holding the channel monitor and waiting for this one.
+            pending.add(new PendingKey(key, PendingKey.QUEUE_OVERFLOW));
             selector.wakeup();
         }
+    }
+
+    /** On the IO thread, holding no connection monitor: see closeIfQueueExceeded. */
+    private void logQueueOverflow(SelectionKey key) {
+        ServerAtta atta = (ServerAtta) key.attachment();
+        if (atta == null) return;
+        String msg;
+        synchronized (atta) {
+            msg = atta.overflowMessage;
+        }
+        if (msg == null) return;
+        // A real exception, not null: DEFAULT_WARN_LOGGER prints
+        // e.getMessage() unconditionally, and Telemetry.log swallows the
+        // resulting NPE -- so passing null makes the only diagnostic this
+        // feature has silent in the default configuration.
+        Telemetry.log(warnLogger, msg, new IOException(msg));
+        Telemetry.log(eventLogger, eventNames.serverQueueOverflow);
     }
 
     void responseComplete(SelectionKey key) {
@@ -922,6 +939,9 @@ public class HttpServer implements Runnable {
                         resumeAfterResponse(k.key);
                     } else if (k.Op == PendingKey.NOTIFY_WRITABLE) {
                         notifyWritable(k.key);
+                    } else if (k.Op == PendingKey.QUEUE_OVERFLOW) {
+                        logQueueOverflow(k.key);
+                        closeKey(k.key, CLOSE_AWAY);
                     } else {
                         closeKey(k.key, k.Op);
                     }
