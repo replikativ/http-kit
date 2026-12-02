@@ -1,4 +1,4 @@
-(defproject org.replikativ/http-kit "2.9.0-beta4-replikativ.1"
+(defproject org.replikativ/http-kit "2.9.0-beta5-replikativ.1"
   :author "Feng Shen (@shenfeng) and contributors"
   :description "Replikativ compatibility distribution of http-kit with bounded outbound queues and WebSocket compression"
   :url "https://github.com/replikativ/http-kit"
@@ -7,7 +7,7 @@
         :url "https://github.com/replikativ/http-kit"
         :connection "scm:git:https://github.com/replikativ/http-kit.git"
         :developerConnection "scm:git:ssh://git@github.com/replikativ/http-kit.git"
-        :tag "replikativ-v2.9.0-beta4.1"}
+        :tag "replikativ-v2.9.0-beta5.1"}
 
   :license
   {:name "Apache License, Version 2.0"

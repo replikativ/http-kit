@@ -119,7 +119,7 @@
   (GET "/headers" [] many-headers-handler)
   (ANY "/spec" [] (fn [req] (pr-str (dissoc req :body :async-channel))))
   (GET "/string" [] (fn [req] {:status 200
-                               :headers {"Content-Type" "text/plain"}
+                               :headers {:content-type "text/plain"} ; Keyword, Ref. #343
                                :body "Hello World"}))
   (GET "/iseq" [] (fn [req] {:status 200
                              :headers {"Content-Type" "text/plain"}
@@ -151,6 +151,10 @@
   (GET "/slow" [] slow-server-handler)
   (GET "/streaming" [] streaming-handler)
   (GET "/async-just-body" [] async-just-body)
+  (GET "/streaming-empty-first" []
+    (fn [req]
+      (as-channel req
+        {:on-open (fn [ch] (send! ch "" false) (send! ch "hello"))})))
   (GET "/i-set-date" [] (fn [req] {:status 200
                                    :headers {"Date" "Tue, 7 Mar 2017 19:52:50 GMT"}
                                    :body ""}))
@@ -431,6 +435,9 @@
       (is (= (:body resp) s))
       (check-on-close-called))))
 
+(deftest test-streaming-empty-first-send
+  (is (= "hello" (:body @(client/get "http://localhost:4347/streaming-empty-first")))))
+
 (deftest test-client-abort-server-receive-on-close
   (doseq [i (range 0 2)]
     (SpecialHttpClient/getPartial "http://localhost:4347/slow")
@@ -456,7 +463,10 @@
   (doseq [_ (range 0 20)]
     (let [path (str "/abc" (subs const-string 0 (+ (rand-int 4000) 8192)))
           resp @(client/get (str "http://localhost:4347" path))]
-      (is (= 414 (:status resp))))))
+      (is (= 414 (:status resp)))))
+  (is (= 431 (:status @(client/get "http://localhost:4347/"
+                         {:headers {"cookie" (subs const-string 0 9000)}})))
+    "Header line too long"))
 
 (deftest test-client-sent-one-byte-a-time
   (doseq [_ (range 0 4)]
@@ -564,15 +574,21 @@
     (is (= 200 (:status @resp)))))
 
 (deftest test-server-status
-  (let [server (run-server (slow-request-handler 500) {:port 3474 :legacy-return-value? false})
-        resp_  (future (try (http/get "http://localhost:3474") (catch Exception e {:status "fail"})))]
+  (let [entered_ (promise)
+        release_ (promise)
+        server   (run-server (fn [_] (deliver entered_ true) (deref release_ 5000 nil) {:body "ok"})
+                   {:port 3474 :legacy-return-value? false})
+        resp_    (future (try (http/get "http://localhost:3474") (catch Exception e {:status "fail"})))]
 
-    (deref resp_ 100 nil) ; Ensure http/get has started
-
+    (is (deref entered_ 5000 false) "Request in flight")
     (is (= (server-status server) :running))
-    (let [f_ (future (server-stop! server {:timeout 1000}))]
-      (deref f_ 100 nil) ; Ensure stop call has started
+    (let [f_ (future (server-stop! server {:timeout 5000}))]
+      (loop [n 0] ; Await stop call start (it then blocks on held request)
+        (when (and (= (server-status server) :running) (< n 500))
+          (Thread/sleep 10)
+          (recur (inc n))))
       (is (= (server-status server) :stopping))
+      (deliver release_ true)
       (is (= (deref @f_ 5000 false) true)))
 
     (is (= (server-status server) :stopped))
@@ -662,6 +678,51 @@
       (is (= "0" (:body (get @responses_ 0))))
       (is (= "1" (:body (get @responses_ 1))))
       (is (= "2" (:body (get @responses_ 2)))))))
+
+(deftest test-pipelined-requests-await-response-drain ; Ref. #619
+  (let [n-reqs   100
+        n-calls_ (atom 0)
+        padding  (apply str (repeat (* 256 1024) "x"))
+        server   (run-server
+                   (fn [_] {:body (str (format "%05d" (swap! n-calls_ inc)) padding)})
+                   {:port 3474})]
+    (try
+      (with-open [socket (doto (java.net.Socket. "localhost" 3474) (.setSoTimeout 10000))]
+        (.write (.getOutputStream socket)
+          (.getBytes
+            (str (apply str (repeat (dec n-reqs) "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+              "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))
+
+        (Thread/sleep 500)
+        (is (< 0 @n-calls_ n-reqs) "Client isn't reading, so later requests aren't yet handled")
+
+        (is (= (map #(format "%05d" %) (range 1 (inc n-reqs)))
+               (map second (re-seq #"\r\n\r\n(\d{5})" (slurp (.getInputStream socket) :encoding "ISO-8859-1"))))
+          "All responses arrive in order once client reads"))
+      (finally (server)))))
+
+(deftest test-queued-bytes ; Ref. #619
+  (let [ch_    (promise)
+        server (run-server (fn [req] (as-channel req {:on-open #(deliver ch_ %)})) {:port 3474})]
+    (try
+      (with-open [socket (java.net.Socket. "localhost" 3474)]
+        (.write (.getOutputStream socket) (.getBytes "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        (let [ch    (deref ch_ 5000 nil)
+              chunk (apply str (repeat (* 64 1024) "x"))]
+
+          (is (= 0 (queued-bytes ch)))
+          (dotimes [_ 400] (send! ch chunk false))
+          (is (pos? (queued-bytes ch)) "Client isn't reading, so sends queue")
+
+          (future ; Client starts reading
+            (let [in (.getInputStream socket), buf (byte-array 65536)]
+              (while (pos? (.read in buf)))))
+          (loop [n 0] ; Await client catching up
+            (when (and (pos? (queued-bytes ch)) (< n 500))
+              (Thread/sleep 10)
+              (recur (inc n))))
+          (is (= 0 (queued-bytes ch)) "Client has read everything")))
+      (finally (server)))))
 
 (defroutes custom-routes
   (GET "/" [] "hello world"))

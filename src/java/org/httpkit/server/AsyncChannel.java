@@ -17,6 +17,7 @@ import java.nio.channels.SocketChannel;
 import java.util.Map;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.httpkit.HttpUtils.*;
@@ -63,6 +64,29 @@ public class AsyncChannel {
     // messages sent from a WebSocket client should be handled orderly by server
     // Changed from a Single Thread(IO event thread), no volatile needed
     LinkingRunnable serialTask;
+
+    // Approx memory held by received WebSocket frames not yet handled.
+    // Reading from the client is paused at the max, and resumed once
+    // handlers catch up.
+    static final long MAX_UNHANDLED_BYTES = 1024 * 1024;
+    final AtomicLong unhandledBytes = new AtomicLong();
+
+    private static long cost(Frame frame) {
+        return frame.data.length + 128L; // Payload + overhead
+    }
+
+    void frameReceived(Frame frame) {
+        unhandledBytes.addAndGet(cost(frame));
+    }
+
+    void frameHandled(Frame frame) {
+        long cost = cost(frame);
+        long now = unhandledBytes.addAndGet(-cost);
+        long resumeAt = MAX_UNHANDLED_BYTES / 2;
+        if (now < resumeAt && now + cost >= resumeAt) {
+            server.responseComplete(key); // Resume reading if paused
+        }
+    }
 
     public AsyncChannel(SelectionKey key, HttpServer server) {
         this.key = key;
@@ -145,8 +169,9 @@ public class AsyncChannel {
         } else {
             if (request.version == HttpVersion.HTTP_1_1) {
                 ByteBuffer[] bb = HttpEncodeChunked(status, headers, body, server.serverHeader);
-                if (bb.length == 1) {
-                    buffers = bb;
+                if (bb.length == 1 || !bb[1].hasRemaining()) {
+                    // An empty chunk would end the response
+                    buffers = new ByteBuffer[]{bb[0]};
                 } else {
                     buffers = new ByteBuffer[]{
                             bb[0], // header
@@ -339,7 +364,7 @@ public class AsyncChannel {
             ringHandler = closeRingHandler;
         }
         if (websocket) {
-            server.tryWrite(key, WsEncode(OPCODE_CLOSE, closePayload));
+            server.tryWriteClose(key, WsEncode(OPCODE_CLOSE, closePayload));
         } else if (request.version == HttpVersion.HTTP_1_0) {
             server.finishCloseDelimitedResponse(key);
         } else {
@@ -568,10 +593,17 @@ public class AsyncChannel {
         return atta == null || atta.writable();
     }
 
-    /** Bytes accepted from the application but not yet written to the socket. */
+    /**
+     * Bytes accepted from the application but not yet written to the socket.
+     * 0 once the channel is closed: the connection may be serving another
+     * channel by then.
+     */
     public long queuedBytes() {
         ServerAtta atta = (ServerAtta) key.attachment();
-        return atta == null ? 0 : atta.queuedBytes();
+        if (atta == null) return 0;
+        synchronized (atta) {
+            return isClosed() ? 0 : atta.queuedBytes;
+        }
     }
 
     /** One-shot continuation guarded by the attached ServerAtta's monitor. */

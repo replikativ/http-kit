@@ -6,6 +6,7 @@ import java.util.LinkedList;
 
 public abstract class ServerAtta {
     final LinkedList<ByteBuffer> toWrites = new LinkedList<ByteBuffer>();
+    boolean closeSent; // WebSocket Close frame sent, guarded by this
 
     /**
      * One entry per logical write that left bytes in {@link #toWrites}. Entries
@@ -153,6 +154,7 @@ public abstract class ServerAtta {
 
     ByteBuffer pendingInput;
     boolean requestInProgress;
+    boolean awaitingDrain; // Response complete, but not yet fully written
 
     protected AsyncChannel channel;
 

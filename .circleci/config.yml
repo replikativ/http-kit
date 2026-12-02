@@ -54,8 +54,8 @@ jobs:
             lein pom
             lein jar
       - store_artifacts:
-          path: target/http-kit-2.9.0-beta4-replikativ.1.jar
-          destination: http-kit-2.9.0-beta4-replikativ.1.jar
+          path: target/http-kit-2.9.0-beta5-replikativ.1.jar
+          destination: http-kit-2.9.0-beta5-replikativ.1.jar
 
   deploy:
     executor:
@@ -69,7 +69,7 @@ jobs:
             - lein-v1-jdk17-
       - run:
           name: Verify release tag
-          command: test "$CIRCLE_TAG" = "replikativ-v2.9.0-beta4.1"
+          command: test "$CIRCLE_TAG" = "replikativ-v2.9.0-beta5.1"
       - run:
           name: Deploy org.replikativ/http-kit to Clojars
           command: lein deploy clojars
@@ -110,6 +110,6 @@ workflows:
             branches:
               ignore: /.*/
             tags:
-              only: /^replikativ-v2\.9\.0-beta4\.1$/
+              only: /^replikativ-v2\.9\.0-beta5\.1$/
           requires:
             - build

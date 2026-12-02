@@ -26,7 +26,7 @@
 (extend-type HttpServer
   IHttpServer
   (server-port   [s] (.getPort s))
-  (server-status [s] (keyword (str/lower-case (.name (.getStatus s)))))
+  (server-status [s] (keyword (.toLowerCase (.name (.getStatus s)) java.util.Locale/ROOT)))
   (-server-stop! [s {:keys [timeout] :or {timeout 100}}]
     (let [p_ (promise)]
       (when (.stop s timeout #(deliver p_ true))
@@ -58,7 +58,12 @@
 
   When on JVM 21+, uses `newVirtualThreadPerTaskExecutor` by default.
   Otherwise creates a standard `ThreadPoolExecutor` with default min and max
-  thread count auto-selected based on currently available processor count."
+  thread count auto-selected based on currently available processor count.
+
+  On JVM 21-23, all virtual threads can stall when enough of them block
+  inside a `synchronized` block, as Clojure <1.12 does when realizing lazy
+  seqs and delays (e.g. a `map` over blocking IO calls). If affected: prefer
+  Clojure 1.12+ or JVM 24+, or use `{:allow-virtual? false}`."
 
   [{:keys [queue-size n-min-threads n-max-threads prefix allow-virtual?] :as opts}]
   (utils/new-worker
@@ -151,7 +156,7 @@
        Files above this size (in MB) are mapped into memory for efficiency when served.
        Memory mapping could result to file locking. Defaults to 20 (MB).
 
-  [1] Ref. http://http-kit.org/migration.html for differences."
+  [1] Ref. https://http-kit.github.io/migration.html for differences."
 
   [handler
    & [{:keys [ip port max-body max-ws max-line
@@ -388,8 +393,17 @@
     it may resume. Same shape as Netty's `Channel.isWritable()`.")
 
   (queued-bytes [ch]
-    "Bytes accepted from the application but not yet written to the socket for
-    this channel. A gauge, for metrics; stale on return by construction.")
+    "Returns the number of bytes sent to given channel (e.g. with `send!`) that
+    are still queued in server memory, waiting to be written to the client's
+    socket. Returns 0 for closed channels. A gauge, for metrics; stale on
+    return by construction.
+
+    The queue is unbounded unless `:max-queued-bytes` is set, so it keeps
+    growing for as long as you send data faster than the client reads it. Use
+    `writable?` and `on-writable` to pace a producer, or this to detect slow
+    clients and skip sends or `close` the channel.
+
+    For Ring WebSockets, the channel is the Ring request's `:async-channel`.")
 
   (on-writable [ch callback]
     "Register a one-shot `(fn [])` continuation for writable state.
