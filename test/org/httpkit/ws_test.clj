@@ -85,7 +85,15 @@
     (fn [req]
       (as-channel req
         {:on-open (fn [^AsyncChannel ch]
-                    (.serverClose ch 1000 "bye"))}))))
+                    (.serverClose ch 1000 "bye"))})))
+  (GET "/bad-close-status" []
+    (fn [req]
+      (as-channel req
+        {:on-open (fn [^AsyncChannel ch]
+                    (try
+                      (.serverClose ch 2000 "accepted")
+                      (catch IllegalArgumentException _
+                        (.serverClose ch 1000 "rejected"))))}))))
 
 (use-fixtures :once (fn [f]
                       (let [server (run-server
@@ -279,7 +287,15 @@
       (is (= 0x8 opcode))
       (is (= 1000 (bit-or (bit-shift-left (bit-and 0xff (aget ^bytes body 0)) 8)
                     (bit-and 0xff (aget ^bytes body 1)))))
-      (is (= "bye" (String. ^bytes body 2 (- (alength ^bytes body) 2) "UTF-8"))))))
+      (is (= "bye" (String. ^bytes body 2 (- (alength ^bytes body) 2) "UTF-8")))
+
+      (write-frames! socket [(masked-frame true 0 0x8 body)])
+      (is (= -1 (.read (.getInputStream socket))) "Server closes connection on client's reply")))
+
+  (with-open [^Socket socket (raw-websocket "/close-reason")]
+    (read-frame socket)
+    (write-frames! socket [(masked-frame true 0x40 0x1 "bad")])
+    (is (= -1 (.read (.getInputStream socket))) "Server sends only one Close frame")))
 
 (defn- server-closes-after? [frames]
   (with-open [^Socket socket (raw-websocket)]
@@ -327,6 +343,48 @@
             [(masked-frame true 0 0x8 (byte-array [0]))]]]]
     (testing description
       (is (server-closes-after? frames)))))
+
+(deftest test-unassigned-websocket-close-statuses ; Ref. #620
+  (testing "Inbound: connection failed with 1002, not echoed"
+    (doseq [status [1016 2000 2999]]
+      (with-open [^Socket socket (raw-websocket)]
+        (write-frames! socket
+          [(masked-frame true 0 0x8
+             (byte-array [(unchecked-byte (bit-shift-right status 8)) (unchecked-byte status)]))])
+        (is (= 1002 (close-status (read-frame socket))) (str status)))))
+
+  (testing "Outbound: rejected, leaving channel usable"
+    (with-open [^Socket socket (raw-websocket "/bad-close-status")]
+      (let [{:keys [^bytes body] :as frame} (read-frame socket)]
+        (is (= 1000 (close-status frame)))
+        (is (= "rejected" (String. body 2 (- (alength body) 2) "UTF-8")))))))
+
+(deftest test-websocket-reads-pause-while-handlers-behind ; Ref. #619
+  (let [n-msgs    1000 ; ~16MB, more than socket buffers hold
+        release_  (promise)
+        received_ (atom [])
+        server    (run-server
+                    (fn [req]
+                      (as-channel req
+                        {:on-receive (fn [_ msg] @release_ (swap! received_ conj msg))}))
+                    {:port 4353})]
+    (try
+      (with-open [^Socket socket (raw-websocket 4353 "/")]
+        (let [padding (apply str (repeat (* 16 1024) "x"))
+              msgs    (mapv #(str % padding) (range n-msgs))
+              frames  (ByteArrayOutputStream.)
+              _       (doseq [msg msgs] (.write frames ^bytes (masked-frame true 0 0x1 msg)))
+              sent_   (future (.write (.getOutputStream socket) (.toByteArray frames)) true)]
+
+          (is (= :blocked (deref sent_ 500 :blocked)) "Server stops reading while handler is blocked")
+          (deliver release_ true)
+          (is (true? (deref sent_ 10000 :blocked)))
+          (loop [n 0] ; Await handlers
+            (when (and (< (count @received_) n-msgs) (< n 1000))
+              (Thread/sleep 10)
+              (recur (inc n))))
+          (is (= msgs @received_) "All messages handled, in order")))
+      (finally (server)))))
 
 (deftest test-websocket
   (doseq [_ (range 1 4)]

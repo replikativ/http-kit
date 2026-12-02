@@ -335,7 +335,7 @@ public class HttpClient implements Runnable {
                 }
             } else {
                 ByteBuffer[] buffers = req.request;
-                long written = ch.write(buffers);
+                long written = HttpUtils.cappedWrite(ch, buffers);
                 if (written > 0) {
                     req.onProgress(now);
                 }
@@ -528,22 +528,22 @@ public class HttpClient implements Runnable {
         headers.encodeHeaders(bytes);
         ByteBuffer headBuffer = ByteBuffer.wrap(bytes.get(), 0, bytes.length());
 
-        if (bodyBuffer == null) {
+        if (bodyBuffer == null || !bodyBuffer.hasRemaining()) {
             return new ByteBuffer[]{headBuffer};
         } else {
             return new ByteBuffer[]{headBuffer, bodyBuffer};
         }
     }
 
-    private HeaderMap requestHeaders(Map<String, Object> source) throws ProtocolException {
+    private HeaderMap requestHeaders(Map<?, ?> source) throws ProtocolException {
         HeaderMap headers = new HeaderMap();
         if (source == null) {
             return headers;
         }
 
         Set<String> singletons = new HashSet<String>();
-        for (Map.Entry<String, Object> entry : source.entrySet()) {
-            String name = HttpUtils.camelCase(entry.getKey());
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            String name = HeaderMap.headerName(entry.getKey());
             if ("Transfer-Encoding".equals(name)) {
                 throw new ProtocolException("Chunked request bodies are not supported");
             }

@@ -996,3 +996,49 @@
       (is (thrown? org.httpkit.server.WebSocketException
                    (.decompress p (byte-array [0x00])))
           "decompress after end fails cleanly rather than touching freed native memory"))))
+
+(deftest a-message-ending-inside-a-stored-block-is-rejected
+  (testing "A well-formed message ends at a sync flush, so the appended tail
+            is only the LEN/NLEN of an empty stored block. A payload that
+            stops INSIDE a stored block made the inflater take the tail as
+            data: the message arrived with four foreign octets, and under
+            context takeover the next message continued that block."
+    (let [p (pmd "permessage-deflate")]
+      (try
+        ;; stored block header (BFINAL=0, BTYPE=00), LEN=10, NLEN, then only
+        ;; three of the ten promised octets
+        (is (= 1002 (try (.decompress p (byte-array (map unchecked-byte
+                                                       [0x00 0x0a 0x00 0xf5 0xff
+                                                        (int \a) (int \b) (int \c)])))
+                         :accepted
+                         (catch org.httpkit.server.WebSocketException e
+                           (.getCloseStatus e)))))
+        (finally (.end p)))))
+  (testing "a stored block that is complete still decodes"
+    (let [p (pmd "permessage-deflate")]
+      (try
+        ;; LEN=3 "abc", then the empty-block header bits the tail completes
+        (is (= "abc" (String. (.decompress p (byte-array (map unchecked-byte
+                                                             [0x00 0x03 0x00 0xfc 0xff
+                                                              (int \a) (int \b) (int \c) 0x00])))
+                              "UTF-8")))
+        (finally (.end p))))))
+
+(defn- hex->bytes [^String h]
+  (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16)) (partition 2 h))))
+
+(deftest output-pending-at-the-end-of-input-is-not-mistaken-for-a-broken-tail
+  (testing "zlib can consume all input while still holding decoded output that
+            did not fit the buffer; it must come out before the tail is
+            measured, or a valid message is rejected. This is \"a\" x 4099
+            from a zlib raw deflater, level 6, sync flush, tail removed."
+    (let [p (pmd "permessage-deflate")]
+      (try
+        (is (= (apply str (repeat 4099 "a"))
+               (String. (.decompress p (hex->bytes "ecc18100000000c320d6f94b1ce455010000000706"))
+                        "UTF-8")))
+        (testing "and every length around the buffer size round-trips"
+          (doseq [n (range 4000 4400)]
+            (let [s (apply str (repeat n "a"))]
+              (is (= s (roundtrip p s)) (str "len " n)))))
+        (finally (.end p))))))

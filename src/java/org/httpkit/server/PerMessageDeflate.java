@@ -391,7 +391,19 @@ public class PerMessageDeflate {
             // check above exists to prevent.
             int[] budget = new int[2];   // ceilings span both calls
             if (!inflate(data, out, buf, budget)) {
+                // A well-formed message ends at a sync flush, so the tail is
+                // only the LEN/NLEN of an empty stored block and inflates to
+                // nothing. Output here means the payload ended INSIDE a stored
+                // block: the tail was taken as data, the message would be
+                // delivered corrupted, and with context takeover the next
+                // message's octets would continue that block.
+                int beforeTail = out.length();
                 inflate(TAIL, out, buf, budget);
+                if (out.length() != beforeTail) {
+                    throw new WebSocketException(1002,
+                            "Invalid permessage-deflate payload: message ends "
+                            + "inside a stored DEFLATE block");
+                }
             }
         } catch (DataFormatException e) {
             throw new WebSocketException(1002, "Invalid permessage-deflate payload: "
@@ -436,7 +448,12 @@ public class PerMessageDeflate {
             int producedBefore = out.length();
             inflater.setInput(src, offset, src.length - offset);
             int n;
-            while (!inflater.finished() && !inflater.needsInput()
+            // Not guarded by needsInput(): zlib can have consumed all input
+            // yet still hold decoded output that did not fit in buf (a match
+            // or literal decoded at the very end). Keep inflating until it
+            // returns nothing, so the message is complete before the tail is
+            // measured in decompress().
+            while (!inflater.finished()
                     && (n = inflater.inflate(buf)) > 0) {
                 // Bounded here and not only in WSDecoder: the decoder limits
                 // the bytes RECEIVED, which says nothing about the size after

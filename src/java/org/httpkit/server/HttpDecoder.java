@@ -198,7 +198,7 @@ public class HttpDecoder {
                     readHeaders(buffer);
                     break;
                 case READ_CHUNK_SIZE:
-                    line = lineReader.readLine(buffer);
+                    line = readChunkLine(buffer);
                     if (line != null) {
                         readRemaining = getChunkSize(line);
                         if (readRemaining == 0) {
@@ -244,9 +244,18 @@ public class HttpDecoder {
         request.setBody(content, readCount);
     }
 
+    // Reads a chunk size or chunk delimiter line
+    private String readChunkLine(ByteBuffer buffer) throws ProtocolException {
+        try {
+            return lineReader.readLine(buffer);
+        } catch (LineTooLargeException e) {
+            throw new ProtocolException("HTTP chunk: " + e.getMessage());
+        }
+    }
+
     private void readEmptyLine(ByteBuffer buffer, State nextState)
-            throws LineTooLargeException, ProtocolException {
-        String line = lineReader.readLine(buffer);
+            throws ProtocolException {
+        String line = readChunkLine(buffer);
         if (line != null) {
             if (!line.isEmpty()) {
                 throw new ProtocolException("Expected an empty line, but found " + line);
@@ -255,9 +264,8 @@ public class HttpDecoder {
         }
     }
 
-    private void readTrailers(ByteBuffer buffer)
-            throws LineTooLargeException, ProtocolException {
-        String line = readHeaderLine(buffer);
+    private void readTrailers(ByteBuffer buffer) throws ProtocolException {
+        String line = readFieldLine(buffer);
         while (line != null) {
             if (line.isEmpty()) {
                 finish();
@@ -269,7 +277,7 @@ public class HttpDecoder {
                 throw new ProtocolException("Forbidden trailer field: " + name);
             }
             HttpUtils.splitAndAddHeader(line, headers);
-            line = readHeaderLine(buffer);
+            line = readFieldLine(buffer);
         }
     }
 
@@ -280,12 +288,12 @@ public class HttpDecoder {
         readCount += toRead;
     }
 
-    private void readHeaders(ByteBuffer buffer) throws LineTooLargeException,
-            RequestTooLargeException, ProtocolException {
-        String line = readHeaderLine(buffer);
+    private void readHeaders(ByteBuffer buffer)
+            throws RequestTooLargeException, ProtocolException {
+        String line = readFieldLine(buffer);
         while (line != null && !line.isEmpty()) {
             HttpUtils.splitAndAddHeader(line, headers);
-            line = readHeaderLine(buffer);
+            line = readFieldLine(buffer);
         }
 
         if (line == null) {
@@ -357,6 +365,15 @@ public class HttpDecoder {
         content = null;
         lineReader.reset();
         request = null;
+    }
+
+    // Reads a header line other than the request line
+    private String readFieldLine(ByteBuffer buffer) throws ProtocolException {
+        try {
+            return readHeaderLine(buffer);
+        } catch (LineTooLargeException e) {
+            throw new HeadersTooLargeException("HTTP header: " + e.getMessage());
+        }
     }
 
     private String readHeaderLine(ByteBuffer buffer)

@@ -6,6 +6,7 @@ import static java.nio.channels.SelectionKey.OP_ACCEPT;
 import static java.nio.channels.SelectionKey.OP_READ;
 import static java.nio.channels.SelectionKey.OP_WRITE;
 import static org.httpkit.HttpUtils.HttpEncode;
+import static org.httpkit.HttpUtils.cappedWrite;
 import static org.httpkit.HttpUtils.WsEncode;
 import static org.httpkit.server.Frame.CloseFrame.CLOSE_AWAY;
 import static org.httpkit.server.Frame.CloseFrame.CLOSE_NORMAL;
@@ -15,6 +16,7 @@ import java.io.Closeable;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.CancelledKeyException;
 import java.nio.channels.ClosedSelectorException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -57,6 +59,8 @@ class PendingKey {
     public static final int OP_WRITE = -1;
     public static final int RESPONSE_COMPLETE = -2;
     public static final int NOTIFY_WRITABLE = -3;
+    // max-queued-bytes exceeded: log, then close (see closeIfQueueExceeded)
+    public static final int QUEUE_OVERFLOW = -4;
 }
 
 public class HttpServer implements Runnable {
@@ -350,7 +354,8 @@ public class HttpServer implements Runnable {
     }
 
     private boolean canReadWhileInProgress(ServerAtta atta) {
-        return atta.pendingInput == null || atta.pendingInput.position() < buffer.capacity();
+        return !atta.awaitingDrain
+            && (atta.pendingInput == null || atta.pendingInput.position() < buffer.capacity());
     }
 
     private void updateInterestOps(SelectionKey key) {
@@ -363,7 +368,8 @@ public class HttpServer implements Runnable {
         synchronized (atta) {
             int readOp = atta.requestInProgress && canReadWhileInProgress(atta) ? OP_READ : 0;
             if (!atta.toWrites.isEmpty()) {
-                key.interestOps(OP_WRITE | readOp);
+                // WebSockets don't read while writes are queued
+                key.interestOps(OP_WRITE | (atta instanceof WsAtta ? 0 : readOp));
             } else if (atta.requestInProgress) {
                 key.interestOps(readOp);
             } else if (atta.isKeepAlive()) {
@@ -385,6 +391,17 @@ public class HttpServer implements Runnable {
 
         ServerAtta atta = (ServerAtta) key.attachment();
         if (!atta.requestInProgress) {
+            return;
+        }
+
+        // HTTP: handle the next (pipelined) request only once the response is
+        // written, otherwise a client that doesn't read its responses could
+        // queue them without bound.
+        synchronized (atta) {
+            atta.awaitingDrain = atta instanceof HttpAtta && !atta.toWrites.isEmpty();
+        }
+        if (atta.awaitingDrain) {
+            updateInterestOps(key);
             return;
         }
         atta.requestInProgress = false;
@@ -496,8 +513,6 @@ public class HttpServer implements Runnable {
                     handler.handle(atta.channel, frame);
                     atta.decoder.reset();
                 } else if (frame instanceof CloseFrame) {
-                    // A snapshot
-                    boolean closed = atta.channel.isClosed();
                     int status = ((CloseFrame) frame).getStatus();
                     String reason = ((CloseFrame) frame).getReason();
                     atta.closeStatus = status;
@@ -507,11 +522,16 @@ public class HttpServer implements Runnable {
                     atta.keepalive = false;
                     atta.decoder.reset();
 
-                    // Follow RFC6455 5.5.1
-                    // Do not send CLOSE frame again if it has been sent.
-                    if (!closed) {
-                        tryWrite(key, WsEncode(WSDecoder.OPCODE_CLOSE, frame.data));
-                    }
+                    tryWriteClose(key, WsEncode(WSDecoder.OPCODE_CLOSE, frame.data));
+                    return;
+                }
+
+                // Pause reading while handlers are behind, otherwise a client
+                // sending faster than they run could queue frames without bound.
+                if (atta.channel.unhandledBytes.get() >= AsyncChannel.MAX_UNHANDLED_BYTES) {
+                    atta.requestInProgress = true;
+                    savePendingInput(atta, input);
+                    updateInterestOps(key);
                     return;
                 }
             } while (input.hasRemaining()); // consume all
@@ -530,7 +550,22 @@ public class HttpServer implements Runnable {
         atta.closeStatus = status;
         atta.closeReason = error.getMessage();
         byte[] payload = ByteBuffer.allocate(2).putShort((short) status).array();
-        tryWrite(key, WsEncode(WSDecoder.OPCODE_CLOSE, payload));
+        tryWriteClose(key, WsEncode(WSDecoder.OPCODE_CLOSE, payload));
+    }
+
+    // Follow RFC6455 5.5.1: send a WebSocket's Close frame only once
+    void tryWriteClose(SelectionKey key, ByteBuffer closeFrame) {
+        ServerAtta atta = (ServerAtta) key.attachment();
+        synchronized (atta) {
+            if (!atta.closeSent) {
+                atta.closeSent = true;
+                tryWrite(key, closeFrame);
+                return;
+            }
+        }
+        // Our Close frame may be written already, so nothing else would close
+        pending.add(new PendingKey(key, PendingKey.OP_WRITE));
+        selector.wakeup();
     }
 
     private void doRead(final SelectionKey key) {
@@ -571,6 +606,9 @@ public class HttpServer implements Runnable {
         SocketChannel ch = (SocketChannel) key.channel();
         IFn writableCallback = null;
         LinkedList<IFn> completedWrites = null;
+        boolean resume = false;
+        boolean close = false;
+        boolean writeFailed = false;
         try {
             // the sync is per socket (per client). virtually, no contention
             // 1. keep byte data order, 2. ensure visibility
@@ -580,14 +618,23 @@ public class HttpServer implements Runnable {
                 // The return value is exactly what left the queue, so the
                 // accounting stays O(1) rather than re-summing the list.
                 long written = 0;
-                if (size == 1) {
-                    written = ch.write(toWrites.get(0));
-                    // TODO investigate why needed.
-                    // ws request for write, but has no data?
-                } else if (size > 0) {
+                if (size > 0) {
                     ByteBuffer buffers[] = new ByteBuffer[size];
                     toWrites.toArray(buffers);
-                    written = ch.write(buffers, 0, buffers.length);
+                    long before = remainingBytes(buffers);
+                    try {
+                        written = cappedWrite(ch, buffers);
+                    } catch (IOException e) {
+                        // The remote forcibly closed the connection, or stop()
+                        // closed it. cappedWrite writes in chunks, so frames
+                        // from earlier chunks may already be on the socket:
+                        // the buffers' positions say how far it got. Account
+                        // for exactly those bytes here, under the same monitor
+                        // as the write, so a concurrent close cannot fail (and
+                        // a retry duplicate) a frame that was delivered.
+                        written = before - remainingBytes(buffers);
+                        writeFailed = true;
+                    }
                 }
                 atta.queuedBytes -= written;
                 completedWrites = atta.completedWrites(written);
@@ -597,33 +644,48 @@ public class HttpServer implements Runnable {
                         ite.remove();
                     }
                 }
-                if (restoredWritability(atta) && atta.channel != null) {
-                    writableCallback = atta.channel.takeWritableHandler();
-                }
-                // all done
-                if (toWrites.size() == 0) {
-                    if (atta.isKeepAlive()) {
-                        if (atta.requestInProgress) {
-                            key.interestOps(canReadWhileInProgress(atta) ? OP_READ : 0);
+                if (!writeFailed) {
+                    if (restoredWritability(atta) && atta.channel != null) {
+                        writableCallback = atta.channel.takeWritableHandler();
+                    }
+                    // all done
+                    if (toWrites.size() == 0) {
+                        atta.queuedBytes = 0;
+                        if (atta.isKeepAlive()) {
+                            if (atta.awaitingDrain) {
+                                resume = true;
+                            } else if (atta.requestInProgress) {
+                                key.interestOps(canReadWhileInProgress(atta) ? OP_READ : 0);
+                            } else {
+                                key.interestOps(OP_READ);
+                                keptAlive.put(key, true);
+                            }
                         } else {
-                            key.interestOps(OP_READ);
-                            keptAlive.put(key, true);
+                            close = true;
                         }
-                    } else {
-                        closeKey(key, CLOSE_NORMAL);
                     }
                 }
             }
-        } catch (IOException e) { // the remote forcibly closed the connection
-            closeKey(key, CLOSE_AWAY);
-            return;
+        } catch (CancelledKeyException e) {
+            // stop() closed the connection between the write and interestOps:
+            // the accounting above already ran, so complete what it found.
+            writeFailed = true;
         }
         // Fired OUTSIDE the lock: application callbacks must never run while
         // holding the per-connection monitor the write path needs. Byte
         // ownership is completed FIFO; observation of callbacks may interleave
         // with concurrent callers or close after the lock is released.
         invokeWriteCallbacks(completedWrites, null);
+        if (writeFailed) { // the close path fails whatever is still queued
+            closeKey(key, CLOSE_AWAY);
+            return;
+        }
         invokeWriteCallback(writableCallback, null);
+        if (close) { // Outside lock, since close handlers may run
+            closeKey(key, CLOSE_NORMAL);
+        } else if (resume) {
+            resumeAfterResponse(key);
+        }
     }
 
     public boolean tryWrite(final SelectionKey key, ByteBuffer... buffers) {
@@ -655,7 +717,31 @@ public class HttpServer implements Runnable {
      */
     boolean tryWriteAsync(final SelectionKey key, IFn succeed, IFn fail,
                           ByteBuffer... buffers) throws IOException {
-        return tryWrite(key, false, succeed, fail, buffers);
+        ServerAtta atta = (ServerAtta) key.attachment();
+        synchronized (atta) {
+            if (atta.closeSent) {
+                throw new IOException("WebSocket Close frame already sent");
+            }
+            return tryWrite(key, false, succeed, fail, buffers);
+        }
+    }
+
+    /**
+     * Write a WebSocket frame unless our Close frame has gone out: RFC 6455
+     * 5.5.1 forbids data after it. Checked under the same monitor that sends
+     * the Close frame, so a completion callback running before the socket
+     * is torn down cannot slip a data frame behind it. Returns false when
+     * the frame was dropped for that reason.
+     */
+    boolean tryWriteWs(final SelectionKey key, ByteBuffer... buffers) {
+        ServerAtta atta = (ServerAtta) key.attachment();
+        synchronized (atta) {
+            if (atta.closeSent) {
+                return false;
+            }
+            tryWrite(key, false, buffers);
+            return true;
+        }
     }
 
     private boolean tryWrite(final SelectionKey key, boolean chunkInprogress,
@@ -670,14 +756,14 @@ public class HttpServer implements Runnable {
                     // TCP buffer most of time is empty, writable(8K ~ 256k)
                     // One IO thread => One thread reading + Many thread writing
                     // Save 2 system call
-                    ch.write(buffers, 0, buffers.length);
-                    if (buffers[buffers.length - 1].hasRemaining()) {
-                        for (ByteBuffer b : buffers) {
-                            if (b.hasRemaining()) {
-                                atta.toWrites.add(b);
-                                atta.queuedBytes += b.remaining();
-                            }
+                    cappedWrite(ch, buffers);
+                    for (ByteBuffer b : buffers) {
+                        if (b.hasRemaining()) {
+                            atta.toWrites.add(b);
+                            atta.queuedBytes += b.remaining();
                         }
+                    }
+                    if (!atta.toWrites.isEmpty()) {
                         atta.queuedWrite(remainingBytes(buffers), succeed, fail);
                         writtenImmediately = false;
                         updateWritabilityOnGrowth(atta);
@@ -769,18 +855,34 @@ public class HttpServer implements Runnable {
         if (maxQueuedBytes > 0 && atta.queuedBytes > maxQueuedBytes
                 && !atta.overflowClosed) {
             atta.overflowClosed = true;
-            String msg = "closing connection: " + atta.queuedBytes
+            atta.overflowMessage = "closing connection: " + atta.queuedBytes
                     + " bytes queued exceeds max-queued-bytes " + maxQueuedBytes
                     + "; the peer is not reading";
-            // A real exception, not null: DEFAULT_WARN_LOGGER prints
-            // e.getMessage() unconditionally, and Telemetry.log swallows the
-            // resulting NPE -- so passing null makes the only diagnostic this
-            // feature has silent in the default configuration.
-            Telemetry.log(warnLogger, msg, new IOException(msg));
-            Telemetry.log(eventLogger, eventNames.serverQueueOverflow);
-            pending.add(new PendingKey(key, CLOSE_AWAY));
+            // Logged by the IO thread, not here: every caller holds the
+            // connection's monitor, and a logger that closes the channel
+            // (taking the channel monitor) deadlocked against a send!
+            // holding the channel monitor and waiting for this one.
+            pending.add(new PendingKey(key, PendingKey.QUEUE_OVERFLOW));
             selector.wakeup();
         }
+    }
+
+    /** On the IO thread, after the close, holding no connection monitor: see
+     *  closeIfQueueExceeded. */
+    private void logQueueOverflow(SelectionKey key) {
+        ServerAtta atta = (ServerAtta) key.attachment();
+        if (atta == null) return;
+        String msg;
+        synchronized (atta) {
+            msg = atta.overflowMessage;
+        }
+        if (msg == null) return;
+        // A real exception, not null: DEFAULT_WARN_LOGGER prints
+        // e.getMessage() unconditionally, and Telemetry.log swallows the
+        // resulting NPE -- so passing null makes the only diagnostic this
+        // feature has silent in the default configuration.
+        Telemetry.log(warnLogger, msg, new IOException(msg));
+        Telemetry.log(eventLogger, eventNames.serverQueueOverflow);
     }
 
     void responseComplete(SelectionKey key) {
@@ -838,6 +940,13 @@ public class HttpServer implements Runnable {
                         resumeAfterResponse(k.key);
                     } else if (k.Op == PendingKey.NOTIFY_WRITABLE) {
                         notifyWritable(k.key);
+                    } else if (k.Op == PendingKey.QUEUE_OVERFLOW) {
+                        // Close first: that fails the queued writes, so a
+                        // producer waiting on a failure callback (perhaps
+                        // holding a lock the logger wants) is released
+                        // before any logger runs on this thread.
+                        closeKey(k.key, CLOSE_AWAY);
+                        logQueueOverflow(k.key);
                     } else {
                         closeKey(k.key, k.Op);
                     }
@@ -952,10 +1061,10 @@ public class HttpServer implements Runnable {
         Thread cbThread = new Thread(new Runnable() {
                 public void run() {
                     try { serverThread.join(); } catch (InterruptedException e) { }
+                    status.set(Status.STOPPED); // Before callback, so awaiters see STOPPED
                     if (callback != null) {
                         try { callback.run(); } catch (Throwable t) { }
                     }
-                    status.set(Status.STOPPED);
                 }
             });
 

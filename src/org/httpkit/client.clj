@@ -29,19 +29,20 @@
     (str "Basic " (base64-encode (utf8-bytes basic-auth)))))
 
 (defn- name* [v] (if (instance? clojure.lang.Named v) (name v) v))
+(defn- lower-case [s] (.toLowerCase (str s) java.util.Locale/ROOT)) ; Locale independent
 
 (defn- remove-headers-ci [headers names]
   (when headers
     (reduce-kv
       (fn [m k v]
-        (if (contains? names (str/lower-case (str (name* k))))
+        (if (contains? names (lower-case (name* k)))
           m
           (assoc m k v)))
-      (empty headers)
+      {}
       headers)))
 
 (defn- assoc-header-ci [headers header-name value]
-  (assoc (or (remove-headers-ci headers #{(str/lower-case header-name)}) {})
+  (assoc (or (remove-headers-ci headers #{(lower-case header-name)}) {})
     header-name value))
 
 (defn- prepare-request-headers
@@ -69,8 +70,8 @@
 
 (defn- origin [url]
   (let [^URI uri (URI. url)]
-    [(some-> (.getScheme uri) str/lower-case)
-     (some-> (.getHost uri) str/lower-case)
+    [(some-> (.getScheme uri) lower-case)
+     (some-> (.getHost uri) lower-case)
      (HttpUtils/getPort uri)]))
 
 (defn- one-shot-body? [body]
@@ -156,7 +157,12 @@
 
   When on JVM 21+, uses `newVirtualThreadPerTaskExecutor` by default.
   Otherwise creates a standard `ThreadPoolExecutor` with default min and max
-  thread count auto-selected based on currently available processor count."
+  thread count auto-selected based on currently available processor count.
+
+  On JVM 21-23, all virtual threads can stall when enough of them block
+  inside a `synchronized` block, as Clojure <1.12 does when realizing lazy
+  seqs and delays (e.g. a `map` over blocking IO calls). If affected: prefer
+  Clojure 1.12+ or JVM 24+, or use `{:allow-virtual? false}`."
 
   [{:keys [queue-size n-min-threads n-max-threads prefix allow-virtual?] :as opts}]
   (utils/new-worker
@@ -330,14 +336,18 @@ Value may be a delay. See also `make-client`."}
 
     With automatic unzipping:
       `:byte-array`     - bytes[]
-      `:stream`         - ByteInputStream
+      `:stream`         - java.io.InputStream, streams the body as it arrives
+                          (unless a custom `:filter` is used)
       `:text`           - String (charset based on Content-Type header)
-      `:auto`           - As `:text` or `:stream` (based on Content-Type header)
+      `:auto`           - As `:text` or buffered `:stream` (based on Content-Type header)
 
   Request options:
     :url :method :headers :timeout :connect-timeout :idle-timeout :query-params
-    :as :form-params :client :body :basic-auth :user-agent :filter :worker-pool
+    :as :form-params :multipart :client :body :basic-auth :user-agent :filter
+    :worker-pool
 
+    :multipart-mixed?   - Send `:multipart` as multipart/mixed? (default false,
+                          for multipart/form-data)
     :nested-param-style - ∈ #{:comma-separated :array :indexed nil} (default nil)"
 
   [{:keys [client timeout connect-timeout idle-timeout filter worker-pool keepalive as follow-redirects
@@ -381,12 +391,12 @@ Value may be a delay. See also `make-client`."}
                 (binding [*in-callback* true] (callback resp))
                 (catch Throwable t
                   (HttpUtils/printError (str method " " url "'s callback") t)
-                  {:opts opts :error t}))
+                  {:opts (dissoc opts :response) :error t}))
               resp)))
 
         handler
         (reify IResponseHandler
-          (onThrowable [this t] (deliver-resp {:opts opts :error t}))
+          (onThrowable [this t] (deliver-resp {:opts (dissoc opts :response) :error t}))
           (onSuccess [this status headers body]
             (if-let [follow-redirect? (and follow-redirects (#{301 302 303 307 308} status))]
 
