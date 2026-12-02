@@ -7,7 +7,11 @@ jobs:
       fail-fast: false
       matrix:
         java: ['21', '25']
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # No macos-latest in the replikativ fork: its macOS jobs are never
+        # assigned a runner (0 steps, cancelled after ~20 min in the queue),
+        # which only turned CI red. Upstream http-kit runs this smoke test
+        # on macOS for the shared code.
+        os: [ubuntu-latest, windows-latest]
 
     runs-on: ${{ matrix.os }}
 
