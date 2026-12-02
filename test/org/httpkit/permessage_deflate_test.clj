@@ -1023,3 +1023,22 @@
                                                               (int \a) (int \b) (int \c) 0x00])))
                               "UTF-8")))
         (finally (.end p))))))
+
+(defn- hex->bytes [^String h]
+  (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16)) (partition 2 h))))
+
+(deftest output-pending-at-the-end-of-input-is-not-mistaken-for-a-broken-tail
+  (testing "zlib can consume all input while still holding decoded output that
+            did not fit the buffer; it must come out before the tail is
+            measured, or a valid message is rejected. This is \"a\" x 4099
+            from a zlib raw deflater, level 6, sync flush, tail removed."
+    (let [p (pmd "permessage-deflate")]
+      (try
+        (is (= (apply str (repeat 4099 "a"))
+               (String. (.decompress p (hex->bytes "ecc18100000000c320d6f94b1ce455010000000706"))
+                        "UTF-8")))
+        (testing "and every length around the buffer size round-trips"
+          (doseq [n (range 4000 4400)]
+            (let [s (apply str (repeat n "a"))]
+              (is (= s (roundtrip p s)) (str "len " n)))))
+        (finally (.end p))))))

@@ -448,7 +448,12 @@ public class PerMessageDeflate {
             int producedBefore = out.length();
             inflater.setInput(src, offset, src.length - offset);
             int n;
-            while (!inflater.finished() && !inflater.needsInput()
+            // Not guarded by needsInput(): zlib can have consumed all input
+            // yet still hold decoded output that did not fit in buf (a match
+            // or literal decoded at the very end). Keep inflating until it
+            // returns nothing, so the message is complete before the tail is
+            // measured in decompress().
+            while (!inflater.finished()
                     && (n = inflater.inflate(buf)) > 0) {
                 // Bounded here and not only in WSDecoder: the decoder limits
                 // the bytes RECEIVED, which says nothing about the size after
