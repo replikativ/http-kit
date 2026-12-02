@@ -996,3 +996,30 @@
       (is (thrown? org.httpkit.server.WebSocketException
                    (.decompress p (byte-array [0x00])))
           "decompress after end fails cleanly rather than touching freed native memory"))))
+
+(deftest a-message-ending-inside-a-stored-block-is-rejected
+  (testing "A well-formed message ends at a sync flush, so the appended tail
+            is only the LEN/NLEN of an empty stored block. A payload that
+            stops INSIDE a stored block made the inflater take the tail as
+            data: the message arrived with four foreign octets, and under
+            context takeover the next message continued that block."
+    (let [p (pmd "permessage-deflate")]
+      (try
+        ;; stored block header (BFINAL=0, BTYPE=00), LEN=10, NLEN, then only
+        ;; three of the ten promised octets
+        (is (= 1002 (try (.decompress p (byte-array (map unchecked-byte
+                                                       [0x00 0x0a 0x00 0xf5 0xff
+                                                        (int \a) (int \b) (int \c)])))
+                         :accepted
+                         (catch org.httpkit.server.WebSocketException e
+                           (.getCloseStatus e)))))
+        (finally (.end p)))))
+  (testing "a stored block that is complete still decodes"
+    (let [p (pmd "permessage-deflate")]
+      (try
+        ;; LEN=3 "abc", then the empty-block header bits the tail completes
+        (is (= "abc" (String. (.decompress p (byte-array (map unchecked-byte
+                                                             [0x00 0x03 0x00 0xfc 0xff
+                                                              (int \a) (int \b) (int \c) 0x00])))
+                              "UTF-8")))
+        (finally (.end p))))))

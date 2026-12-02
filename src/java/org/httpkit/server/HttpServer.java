@@ -867,7 +867,8 @@ public class HttpServer implements Runnable {
         }
     }
 
-    /** On the IO thread, holding no connection monitor: see closeIfQueueExceeded. */
+    /** On the IO thread, after the close, holding no connection monitor: see
+     *  closeIfQueueExceeded. */
     private void logQueueOverflow(SelectionKey key) {
         ServerAtta atta = (ServerAtta) key.attachment();
         if (atta == null) return;
@@ -940,8 +941,12 @@ public class HttpServer implements Runnable {
                     } else if (k.Op == PendingKey.NOTIFY_WRITABLE) {
                         notifyWritable(k.key);
                     } else if (k.Op == PendingKey.QUEUE_OVERFLOW) {
-                        logQueueOverflow(k.key);
+                        // Close first: that fails the queued writes, so a
+                        // producer waiting on a failure callback (perhaps
+                        // holding a lock the logger wants) is released
+                        // before any logger runs on this thread.
                         closeKey(k.key, CLOSE_AWAY);
+                        logQueueOverflow(k.key);
                     } else {
                         closeKey(k.key, k.Op);
                     }

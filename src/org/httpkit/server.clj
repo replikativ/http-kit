@@ -253,6 +253,12 @@
           (reify HttpServer$ServerChannelFactory (createChannel [this addr] (channel-factory addr)))
           (reify HttpServer$ServerChannelFactory (createChannel [this addr] (ServerSocketChannel/open))))
 
+        ;; Coerced before constructing the server, which binds its port: a
+        ;; bad value throwing after that left the port bound and no stop handle.
+        ws-compression?       (boolean websocket-compression?)
+        ws-max-message-size   (int websocket-max-message-size)
+        ws-compression-threshold (int websocket-compression-threshold)
+
         ^HttpServer
         s (HttpServer. address-finder channel-factory h
                        ^long max-body ^long max-line ^long max-ws proxy-enum ^String server-header
@@ -262,9 +268,7 @@
                        evt-logger
                        evt-names)]
     (.setWebSocketCompression s
-      (boolean websocket-compression?)
-      (int websocket-max-message-size)
-      (int websocket-compression-threshold))
+      ws-compression? ws-max-message-size ws-compression-threshold)
 
     ;; Set after construction rather than threaded through every constructor
     ;; overload; these are volatile and read on each write. Values were
