@@ -257,8 +257,9 @@ public class AsyncChannel {
         if (f != null) {
             f.invoke(mesg);
         } else {
-            // if no ping handler, default to sending a return PONG frame
-            server.tryWrite(key, WsEncode(OPCODE_PONG, mesg));
+            // if no ping handler, default to sending a return PONG frame,
+            // unless our Close frame is already out (RFC 6455 5.5.1)
+            server.tryWriteWs(key, WsEncode(OPCODE_PONG, mesg));
         }
     }
 

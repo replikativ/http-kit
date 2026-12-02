@@ -606,8 +606,7 @@ public class HttpServer implements Runnable {
         LinkedList<IFn> completedWrites = null;
         boolean resume = false;
         boolean close = false;
-        ByteBuffer[] attempted = null;
-        long attemptedBytes = 0;
+        boolean writeFailed = false;
         try {
             // the sync is per socket (per client). virtually, no contention
             // 1. keep byte data order, 2. ensure visibility
@@ -620,9 +619,20 @@ public class HttpServer implements Runnable {
                 if (size > 0) {
                     ByteBuffer buffers[] = new ByteBuffer[size];
                     toWrites.toArray(buffers);
-                    attempted = buffers;
-                    attemptedBytes = remainingBytes(buffers);
-                    written = cappedWrite(ch, buffers);
+                    long before = remainingBytes(buffers);
+                    try {
+                        written = cappedWrite(ch, buffers);
+                    } catch (IOException e) {
+                        // The remote forcibly closed the connection, or stop()
+                        // closed it. cappedWrite writes in chunks, so frames
+                        // from earlier chunks may already be on the socket:
+                        // the buffers' positions say how far it got. Account
+                        // for exactly those bytes here, under the same monitor
+                        // as the write, so a concurrent close cannot fail (and
+                        // a retry duplicate) a frame that was delivered.
+                        written = before - remainingBytes(buffers);
+                        writeFailed = true;
+                    }
                 }
                 atta.queuedBytes -= written;
                 completedWrites = atta.completedWrites(written);
@@ -632,57 +642,42 @@ public class HttpServer implements Runnable {
                         ite.remove();
                     }
                 }
-                if (restoredWritability(atta) && atta.channel != null) {
-                    writableCallback = atta.channel.takeWritableHandler();
-                }
-                // all done
-                if (toWrites.size() == 0) {
-                    atta.queuedBytes = 0;
-                    if (atta.isKeepAlive()) {
-                        if (atta.awaitingDrain) {
-                            resume = true;
-                        } else if (atta.requestInProgress) {
-                            key.interestOps(canReadWhileInProgress(atta) ? OP_READ : 0);
+                if (!writeFailed) {
+                    if (restoredWritability(atta) && atta.channel != null) {
+                        writableCallback = atta.channel.takeWritableHandler();
+                    }
+                    // all done
+                    if (toWrites.size() == 0) {
+                        atta.queuedBytes = 0;
+                        if (atta.isKeepAlive()) {
+                            if (atta.awaitingDrain) {
+                                resume = true;
+                            } else if (atta.requestInProgress) {
+                                key.interestOps(canReadWhileInProgress(atta) ? OP_READ : 0);
+                            } else {
+                                key.interestOps(OP_READ);
+                                keptAlive.put(key, true);
+                            }
                         } else {
-                            key.interestOps(OP_READ);
-                            keptAlive.put(key, true);
-                        }
-                    } else {
-                        close = true;
-                    }
-                }
-            }
-        } catch (IOException | CancelledKeyException e) {
-            // The remote forcibly closed the connection, or stop() closed it
-            // concurrently. cappedWrite writes in chunks, so frames from
-            // earlier chunks may have reached the socket before the error;
-            // the buffers' positions say how far it got. Complete exactly
-            // those writes before closing: the close path fails whatever is
-            // still queued, and failing a delivered frame invites a duplicate
-            // retry. If the accounting already ran (the error came later, from
-            // interestOps), complete what it found.
-            if (completedWrites == null && attempted != null) {
-                synchronized (atta) {
-                    long written = attemptedBytes - remainingBytes(attempted);
-                    atta.queuedBytes -= written;
-                    completedWrites = atta.completedWrites(written);
-                    Iterator<ByteBuffer> ite = atta.toWrites.iterator();
-                    while (ite.hasNext()) {
-                        if (!ite.next().hasRemaining()) {
-                            ite.remove();
+                            close = true;
                         }
                     }
                 }
             }
-            invokeWriteCallbacks(completedWrites, null);
-            closeKey(key, CLOSE_AWAY);
-            return;
+        } catch (CancelledKeyException e) {
+            // stop() closed the connection between the write and interestOps:
+            // the accounting above already ran, so complete what it found.
+            writeFailed = true;
         }
         // Fired OUTSIDE the lock: application callbacks must never run while
         // holding the per-connection monitor the write path needs. Byte
         // ownership is completed FIFO; observation of callbacks may interleave
         // with concurrent callers or close after the lock is released.
         invokeWriteCallbacks(completedWrites, null);
+        if (writeFailed) { // the close path fails whatever is still queued
+            closeKey(key, CLOSE_AWAY);
+            return;
+        }
         invokeWriteCallback(writableCallback, null);
         if (close) { // Outside lock, since close handlers may run
             closeKey(key, CLOSE_NORMAL);
