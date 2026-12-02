@@ -508,25 +508,30 @@ public class AsyncChannel {
                 }
             }
 
+            // false once our Close frame is out (see HttpServer.tryWriteWs)
+            boolean accepted = true;
             if (data instanceof String) { // null is not allowed
                 byte[] bs = ((String) data).getBytes(UTF_8);
-                server.tryWrite(key, wsData(OPCODE_TEXT, bs, bs.length));
+                accepted = server.tryWriteWs(key, wsData(OPCODE_TEXT, bs, bs.length));
             } else if (data instanceof byte[]) {
                 byte[] bs = (byte[]) data;
-                server.tryWrite(key, wsData(OPCODE_BINARY, bs, bs.length));
+                accepted = server.tryWriteWs(key, wsData(OPCODE_BINARY, bs, bs.length));
             } else if (data instanceof InputStream) {
                 DynamicBytes bytes = readAll((InputStream) data);
-                server.tryWrite(key, wsData(OPCODE_BINARY, bytes.get(), bytes.length()));
+                accepted = server.tryWriteWs(key, wsData(OPCODE_BINARY, bytes.get(), bytes.length()));
             } else if (data instanceof Frame.PingFrame) {
-                server.tryWrite(key, WsEncode(OPCODE_PING, ((Frame) data).data));
+                accepted = server.tryWriteWs(key, WsEncode(OPCODE_PING, ((Frame) data).data));
             } else if (data instanceof Frame.PongFrame) {
-                server.tryWrite(key, WsEncode(OPCODE_PONG, ((Frame) data).data));
+                accepted = server.tryWriteWs(key, WsEncode(OPCODE_PONG, ((Frame) data).data));
             } else if (data != null) { // ignore null
                 String mesg = "send! called with data: " + data.toString() +
                         "(" + data.getClass() + "), but only string, byte[], InputStream expected";
                 throw new IllegalArgumentException(mesg);
             }
 
+            if (!accepted) {
+                return false;
+            }
             if (close) {
                 serverClose(1000);
             }

@@ -16,6 +16,7 @@ import java.io.Closeable;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.CancelledKeyException;
 import java.nio.channels.ClosedSelectorException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -605,6 +606,8 @@ public class HttpServer implements Runnable {
         LinkedList<IFn> completedWrites = null;
         boolean resume = false;
         boolean close = false;
+        ByteBuffer[] attempted = null;
+        long attemptedBytes = 0;
         try {
             // the sync is per socket (per client). virtually, no contention
             // 1. keep byte data order, 2. ensure visibility
@@ -617,6 +620,8 @@ public class HttpServer implements Runnable {
                 if (size > 0) {
                     ByteBuffer buffers[] = new ByteBuffer[size];
                     toWrites.toArray(buffers);
+                    attempted = buffers;
+                    attemptedBytes = remainingBytes(buffers);
                     written = cappedWrite(ch, buffers);
                 }
                 atta.queuedBytes -= written;
@@ -647,7 +652,29 @@ public class HttpServer implements Runnable {
                     }
                 }
             }
-        } catch (IOException e) { // the remote forcibly closed the connection
+        } catch (IOException | CancelledKeyException e) {
+            // The remote forcibly closed the connection, or stop() closed it
+            // concurrently. cappedWrite writes in chunks, so frames from
+            // earlier chunks may have reached the socket before the error;
+            // the buffers' positions say how far it got. Complete exactly
+            // those writes before closing: the close path fails whatever is
+            // still queued, and failing a delivered frame invites a duplicate
+            // retry. If the accounting already ran (the error came later, from
+            // interestOps), complete what it found.
+            if (completedWrites == null && attempted != null) {
+                synchronized (atta) {
+                    long written = attemptedBytes - remainingBytes(attempted);
+                    atta.queuedBytes -= written;
+                    completedWrites = atta.completedWrites(written);
+                    Iterator<ByteBuffer> ite = atta.toWrites.iterator();
+                    while (ite.hasNext()) {
+                        if (!ite.next().hasRemaining()) {
+                            ite.remove();
+                        }
+                    }
+                }
+            }
+            invokeWriteCallbacks(completedWrites, null);
             closeKey(key, CLOSE_AWAY);
             return;
         }
@@ -693,7 +720,31 @@ public class HttpServer implements Runnable {
      */
     boolean tryWriteAsync(final SelectionKey key, IFn succeed, IFn fail,
                           ByteBuffer... buffers) throws IOException {
-        return tryWrite(key, false, succeed, fail, buffers);
+        ServerAtta atta = (ServerAtta) key.attachment();
+        synchronized (atta) {
+            if (atta.closeSent) {
+                throw new IOException("WebSocket Close frame already sent");
+            }
+            return tryWrite(key, false, succeed, fail, buffers);
+        }
+    }
+
+    /**
+     * Write a WebSocket frame unless our Close frame has gone out: RFC 6455
+     * 5.5.1 forbids data after it. Checked under the same monitor that sends
+     * the Close frame, so a completion callback running before the socket
+     * is torn down cannot slip a data frame behind it. Returns false when
+     * the frame was dropped for that reason.
+     */
+    boolean tryWriteWs(final SelectionKey key, ByteBuffer... buffers) {
+        ServerAtta atta = (ServerAtta) key.attachment();
+        synchronized (atta) {
+            if (atta.closeSent) {
+                return false;
+            }
+            tryWrite(key, false, buffers);
+            return true;
+        }
     }
 
     private boolean tryWrite(final SelectionKey key, boolean chunkInprogress,
